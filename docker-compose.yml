@@ -1,0 +1,12 @@
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: bookmyshow-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+    command: ["--event-scheduler=ON"]
+    ports:
+      - "3306:3306"
+    volumes:
+      - ./sql:/docker-entrypoint-initdb.d:ro
+

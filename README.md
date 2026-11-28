@@ -1,0 +1,54 @@
+# BookMyShow ticketing backend (MySQL)
+
+A BookMyShow-style ticketing schema in which many users compete for the same seats. It uses **seat-level row locking**, **timed holds**, **idempotent payment webhooks** and a **load test** to show that no seat is ever sold twice.
+
+**Full write-up (tables, attributes, sample rows, normalization, locking strategy, P2 output):** [docs/SCHEMA.md](docs/SCHEMA.md)
+
+## Deliverables
+| Task | Where |
+|---|---|
+| **P1**: entities, attributes, tables (1NF to BCNF), DDL | [sql/01_schema.sql](sql/01_schema.sql), [docs/SCHEMA.md §1–3](docs/SCHEMA.md) |
+| **P1**: sample entries | [sql/02_sample_data.sql](sql/02_sample_data.sql) |
+| **P1**: behavior under high concurrency (locking, holds, webhooks) | [sql/03_booking_procedures.sql](sql/03_booking_procedures.sql), [docs/SCHEMA.md §4](docs/SCHEMA.md) |
+| **P2**: shows at a theatre on a date, with timings | [sql/04_p2_shows_by_theatre_date.sql](sql/04_p2_shows_by_theatre_date.sql), [docs/SCHEMA.md §5](docs/SCHEMA.md) |
+| Concurrency walkthrough and invariant checks | [sql/05_concurrency_demo.sql](sql/05_concurrency_demo.sql) |
+| Load test | [tests/load_test.py](tests/load_test.py) |
+
+## Run it
+Requires **MySQL 8.0.16+**.
+
+```bash
+# Option A: existing MySQL server
+mysql -u root -p < sql/01_schema.sql
+mysql -u root -p < sql/02_sample_data.sql
+mysql -u root -p < sql/03_booking_procedures.sql
+mysql -u root -p < sql/04_p2_shows_by_theatre_date.sql      # P2 output
+mysql -u root -p < sql/05_concurrency_demo.sql              # race scenarios + invariants
+
+# Option B: Docker (runs every script in /sql on first start)
+docker compose up -d
+docker compose exec -T mysql mysql -uroot -proot bookmyshow < sql/04_p2_shows_by_theatre_date.sql
+```
+
+In MySQL Workbench, open each file and run it in the order above. To run the hold-expiry timer automatically, enable the event scheduler:
+
+```sql
+SET GLOBAL event_scheduler = ON;
+```
+
+## Load test
+```bash
+pip install pymysql
+python tests/load_test.py --password root --threads 100 --requests 2000 --webhooks 50
+```
+* **Phase 1:** N threads start together and request holds on 6 hot seats. The test checks that no seat is held twice, in both the client results and the database.
+* **Phase 2:** the same payment webhook is sent 50 times at once, plus 10 new event IDs for the same order. The test checks that there is exactly one `BOOKING_CONFIRMED`.
+
+The test prints throughput and p50/p95/p99 latency, and exits with a non-zero code if any check fails.
+
+## Design summary
+* `show_seat` has one lockable row per (show, seat), with a single owner column. A double booking cannot be stored.
+* Holds use **pessimistic** `SELECT … FOR UPDATE` in primary-key order under READ COMMITTED. They are all-or-nothing and deadlock-free. A `version` column is available for optimistic edits.
+* **Timed holds:** `hold_expires_at`, plus lazy reclaim of expired holds, plus a sweeper EVENT that runs every 30 s with a grace period.
+* **Webhooks:** a de-duplication table with `UNIQUE(gateway, event_id)` and payment state-machine guards. A payment that arrives after its hold was lost is refunded and never double-sells.
+* Recommended Redis (`SET NX PX`) and queue layers for bursts are described in [docs/SCHEMA.md §4.5–4.7](docs/SCHEMA.md).
